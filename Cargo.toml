@@ -31,7 +31,7 @@ icu_segmenter = { version = "~2.2.0", default-features = false, features = ["com
 jni = "0.21"
 levenshtein_automata = "0.2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 roaring = "0.11"
 tantivy = "0.26"
 tantivy-common = "0.11"

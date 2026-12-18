@@ -19,6 +19,8 @@
 
 package org.apache.paimon.index.fulltext;
 
+import java.util.Objects;
+
 public final class FullTextIndexReader implements AutoCloseable {
 
     private long nativePtr;
@@ -51,6 +53,20 @@ public final class FullTextIndexReader implements AutoCloseable {
             throw new NullPointerException("roaringFilter");
         }
         return FullTextNative.searchWithRoaringFilter(requireOpen(), query, limit, roaringFilter);
+    }
+
+    /** All matching row IDs as a portable 64-bit Roaring bitmap. Takes the search JSON DSL. */
+    public byte[] filter(String query) {
+        return FullTextNative.filter(requireOpen(), Objects.requireNonNull(query, "query"));
+    }
+
+    /** Match plain query text against an unindexed value using the writer's analysis options. */
+    public static boolean matches(String text, String query, boolean all, String options) {
+        return FullTextNative.matches(
+                Objects.requireNonNull(text, "text"),
+                Objects.requireNonNull(query, "query"),
+                all,
+                Objects.requireNonNull(options, "options"));
     }
 
     public FullTextReadMetrics readMetrics() {

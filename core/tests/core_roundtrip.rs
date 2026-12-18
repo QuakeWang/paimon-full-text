@@ -19,7 +19,7 @@ use paimon_ftindex_core::io::{PosWriter, ReadRequest, SeekRead, SeekWrite, Slice
 use paimon_ftindex_core::storage::{read_header, write_envelope, ArchiveFileEntry, IndexHeader};
 use paimon_ftindex_core::{
     FullTextIndexConfig, FullTextIndexMetadata, FullTextIndexReader, FullTextIndexWriter,
-    TokenizerConfig, TokenizerKind,
+    FullTextMatcher, TokenizerConfig, TokenizerKind,
 };
 use roaring::RoaringTreemap;
 use std::collections::HashMap;
@@ -72,6 +72,190 @@ fn match_query_and(terms: &str, column: &str) -> String {
         }
     })
     .to_string()
+}
+
+fn assert_search_and_filter(
+    reader: &FullTextIndexReader<SliceReader>,
+    query: &str,
+    expected: &[i64],
+) -> anyhow::Result<()> {
+    let mut ranked = reader.search(query, 10)?.row_ids;
+    ranked.sort_unstable();
+    assert_eq!(ranked, expected, "search: {query}");
+    let rows = reader.filter(query)?;
+    let expected_rows = expected.iter().map(|&id| id as u64).collect();
+    assert_eq!(rows, expected_rows, "filter: {query}");
+    Ok(())
+}
+
+#[test]
+fn unscored_filter_matches_row_evaluation() -> anyhow::Result<()> {
+    let config = FullTextIndexConfig::new().with_positions(false);
+    let mut writer = FullTextIndexWriter::new(config.clone())?;
+    let docs = [
+        "Paimon search",
+        "searches search",
+        "paimon",
+        "",
+        "unrelated",
+    ];
+    let base = 1_i64 << 35;
+    for (i, text) in docs.iter().enumerate() {
+        writer.add_document(base + i as i64, *text)?;
+    }
+    let mut bytes = Vec::new();
+    writer.write(&mut PosWriter::new(&mut bytes))?;
+    let reader = FullTextIndexReader::open(SliceReader::new(bytes))?;
+    for terms in ["Paimon search search", "search", "the", ""] {
+        let mut matcher = FullTextMatcher::new(&config.tokenizer, terms)?;
+        for all in [true, false] {
+            let query = if all {
+                match_query_and(terms, "text")
+            } else {
+                match_query_without_column(terms)
+            };
+            let hits = reader.filter(&query)?;
+            let expected: RoaringTreemap = docs
+                .iter()
+                .enumerate()
+                .filter(|(_, text)| matcher.matches(text, all))
+                .map(|(i, _)| base as u64 + i as u64)
+                .collect();
+            assert_eq!(hits, expected);
+        }
+    }
+    assert_eq!(
+        reader
+            .filter(&match_query_without_column("paimon search"))?
+            .len(),
+        3
+    );
+    assert!(reader.filter("not json").is_err());
+    Ok(())
+}
+
+fn assert_same_filter_reads(
+    reader: &FullTextIndexReader<SliceReader>,
+    unique: &str,
+    repeated: &str,
+) -> anyhow::Result<()> {
+    let filter = |query: &str| -> anyhow::Result<_> {
+        let before = reader.read_metrics();
+        let rows = reader.filter(query)?;
+        let after = reader.read_metrics();
+        // Small postings are served from the block cache. Count those reads too.
+        let reads =
+            (after.pread_ranges - before.pread_ranges) + (after.cache_hits - before.cache_hits);
+        Ok((rows, reads))
+    };
+    reader.filter(unique)?;
+    let (rows, reads) = filter(unique)?;
+    let (repeated_rows, repeated_reads) = filter(repeated)?;
+    assert!(!rows.is_empty());
+    assert_eq!(repeated_rows, rows, "{repeated}");
+    assert_eq!(repeated_reads, reads, "{repeated}");
+    Ok(())
+}
+
+#[test]
+fn filter_reads_each_analyzed_term_once() -> anyhow::Result<()> {
+    let reader = FullTextIndexReader::open(SliceReader::new(build_index()?))?;
+    let nested = |terms| {
+        serde_json::json!({"boolean": {"must": [
+            {"multi_match": {"query": terms, "columns": ["text"]}}
+        ]}})
+        .to_string()
+    };
+    let unique = "paimon search";
+    let repeated = "paimon search PAIMON searches";
+    for (single, duplicates) in [
+        (
+            match_query_without_column(unique),
+            match_query_without_column(repeated),
+        ),
+        (
+            match_query_and(unique, "text"),
+            match_query_and(repeated, "text"),
+        ),
+        (nested(unique), nested(repeated)),
+    ] {
+        assert_same_filter_reads(&reader, &single, &duplicates)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn filter_deduplicates_ngrams() -> anyhow::Result<()> {
+    let config = FullTextIndexConfig::new().tokenizer(TokenizerConfig {
+        tokenizer: TokenizerKind::Ngram,
+        ..TokenizerConfig::default()
+    });
+    let mut writer = FullTextIndexWriter::new(config)?;
+    // A term present in every document can skip the posting list entirely.
+    writer.add_document(1, "000")?;
+    writer.add_document(2, "other")?;
+    let mut bytes = Vec::new();
+    writer.write(&mut PosWriter::new(&mut bytes))?;
+    let reader = FullTextIndexReader::open(SliceReader::new(bytes))?;
+    assert_same_filter_reads(
+        &reader,
+        &match_query_without_column("000"),
+        &match_query_without_column(&"0".repeat(32)),
+    )
+}
+
+#[test]
+fn search_keeps_repeated_term_scores_and_phrase_positions() -> anyhow::Result<()> {
+    let reader = FullTextIndexReader::open(SliceReader::new(build_index()?))?;
+    let single = reader.search(match_query_without_column("paimon"), 10)?;
+    let repeated = reader.search(match_query_without_column("paimon PAIMON"), 10)?;
+    assert_eq!(single.row_ids, repeated.row_ids);
+    assert_eq!(repeated.scores[0], 2.0 * single.scores[0]);
+    assert_search_and_filter(&reader, &phrase_query("paimon paimon", "text"), &[])?;
+    Ok(())
+}
+
+#[test]
+fn row_match_respects_the_postings_token_byte_limit() -> anyhow::Result<()> {
+    use tantivy::tokenizer::MAX_TOKEN_LEN;
+
+    let config = FullTextIndexConfig::new().tokenizer(TokenizerConfig {
+        tokenizer: TokenizerKind::Whitespace,
+        max_token_length: MAX_TOKEN_LEN + 10,
+        stem: false,
+        ascii_folding: false,
+        ..TokenizerConfig::default()
+    });
+    let boundary = "x".repeat(MAX_TOKEN_LEN);
+    let oversized = format!("{}超", "y".repeat(MAX_TOKEN_LEN - 2));
+    let mixed = format!("short {oversized}");
+    let doc = format!("{boundary} {mixed}");
+    let mut writer = FullTextIndexWriter::new(config.clone())?;
+    writer.add_document(0, &doc)?;
+    let mut bytes = Vec::new();
+    writer.write(&mut PosWriter::new(&mut bytes))?;
+    let reader = FullTextIndexReader::open(SliceReader::new(bytes))?;
+
+    for (terms, any, all) in [
+        (boundary, true, true),
+        (oversized, false, false),
+        (mixed, true, false),
+    ] {
+        let mut matcher = FullTextMatcher::new(&config.tokenizer, &terms)?;
+        assert_eq!(
+            reader
+                .filter(&match_query_without_column(&terms))?
+                .contains(0),
+            any
+        );
+        assert_eq!(
+            reader.filter(&match_query_and(&terms, "text"))?.contains(0),
+            all
+        );
+        assert_eq!(matcher.matches(&doc, false), any);
+        assert_eq!(matcher.matches(&doc, true), all);
+    }
+    Ok(())
 }
 
 fn fuzzy_match_query(
@@ -552,6 +736,31 @@ fn phrase_query_uses_positions() -> anyhow::Result<()> {
 }
 
 #[test]
+fn filter_applies_slop_across_the_whole_phrase() -> anyhow::Result<()> {
+    let mut writer = FullTextIndexWriter::new(FullTextIndexConfig::new())?;
+    writer.add_document(1, "red blue green")?;
+    writer.add_document(2, "red fast blue green")?;
+    writer.add_document(3, "red fast blue slow green")?;
+    let mut bytes = Vec::new();
+    writer.write(&mut PosWriter::new(&mut bytes))?;
+    let reader = FullTextIndexReader::open(SliceReader::new(bytes))?;
+
+    let phrase = serde_json::json!({"match_phrase": {"query": "red blue green", "slop": 1}});
+    let exclude = serde_json::json!({"boolean": {
+        "must": [{"match": {"query": "red"}}],
+        "must_not": [phrase]
+    }});
+    let nested = serde_json::json!({"boost": {
+        "positive": {"boolean": {"queries": [["Must", phrase]]}},
+        "negative": {"match": {"query": "fast"}}
+    }});
+    assert_search_and_filter(&reader, &phrase.to_string(), &[1, 2])?;
+    assert_search_and_filter(&reader, &exclude.to_string(), &[3])?;
+    assert_search_and_filter(&reader, &nested.to_string(), &[1, 2])?;
+    Ok(())
+}
+
+#[test]
 fn phrase_query_rejects_index_without_positions() -> anyhow::Result<()> {
     let bytes = build_index_with_config(FullTextIndexConfig::new().with_positions(false))?;
     let reader = FullTextIndexReader::open(SliceReader::new(bytes))?;
@@ -584,6 +793,46 @@ fn jieba_tokenizer_searches_chinese_terms() -> anyhow::Result<()> {
 }
 
 #[test]
+fn jieba_term_queries_ignore_whitespace_tokens() -> anyhow::Result<()> {
+    let config = FullTextIndexConfig::new().tokenizer(TokenizerConfig {
+        tokenizer: TokenizerKind::Jieba,
+        ..TokenizerConfig::default()
+    });
+    let mut writer = FullTextIndexWriter::new(config.clone())?;
+    let docs = ["服务超时", "支付 成功", "服务超时重试", "超时 重试"];
+    for (id, text) in docs.iter().enumerate() {
+        writer.add_document(id as i64, *text)?;
+    }
+    let mut bytes = Vec::new();
+    writer.write(&mut PosWriter::new(&mut bytes))?;
+    let reader = FullTextIndexReader::open(SliceReader::new(bytes))?;
+
+    for (terms, any, all) in [
+        ("超时 重试", vec![0, 2, 3], vec![2, 3]),
+        (" \t\u{3000}", vec![], vec![]),
+    ] {
+        let mut matcher = FullTextMatcher::new(&config.tokenizer, terms)?;
+        for (require_all, expected) in [(false, any), (true, all)] {
+            let query = if require_all {
+                match_query_and(terms, "text")
+            } else {
+                match_query_without_column(terms)
+            };
+            assert_search_and_filter(&reader, &query, &expected)?;
+            for (id, text) in docs.iter().enumerate() {
+                assert_eq!(
+                    matcher.matches(text, require_all),
+                    expected.contains(&(id as i64)),
+                    "query {query}, text {text}"
+                );
+            }
+        }
+    }
+    assert_search_and_filter(&reader, &phrase_query("超时 重试", "text"), &[3])?;
+    Ok(())
+}
+
+#[test]
 fn jieba_tokenizer_supports_chinese_phrase_queries() -> anyhow::Result<()> {
     let config = FullTextIndexConfig::new().tokenizer(TokenizerConfig {
         tokenizer: TokenizerKind::Jieba,
@@ -602,6 +851,44 @@ fn jieba_tokenizer_supports_chinese_phrase_queries() -> anyhow::Result<()> {
     let result = reader.search(phrase_query("北京大学", "text"), 10)?;
 
     assert_eq!(result.row_ids, vec![30]);
+    Ok(())
+}
+
+#[test]
+fn tokenizer_rejects_conflicting_aliases() -> anyhow::Result<()> {
+    let mut options = HashMap::from([
+        ("tokenizer".to_string(), "simple".to_string()),
+        ("fulltext.TOKENIZER".to_string(), "raw".to_string()),
+    ]);
+    assert!(TokenizerConfig::from_options(&options).is_err());
+    options.insert("tokenizer".to_string(), "raw".to_string());
+    assert_eq!(
+        TokenizerConfig::from_options(&options)?.tokenizer,
+        TokenizerKind::Raw
+    );
+    options.insert("jieba.ordinal-position".to_string(), "false".to_string());
+    options.insert(
+        "jieba.ordinal-position-mode".to_string(),
+        "true".to_string(),
+    );
+    assert!(TokenizerConfig::from_options(&options).is_err());
+    Ok(())
+}
+
+#[test]
+fn tokenizer_compares_parsed_alias_values() -> anyhow::Result<()> {
+    let options = HashMap::from([
+        ("tokenizer".to_string(), "raw".to_string()),
+        ("fulltext.TOKENIZER".to_string(), "RAW".to_string()),
+        ("stem".to_string(), "false".to_string()),
+        ("tantivy.stem".to_string(), "FALSE".to_string()),
+        ("max-token-length".to_string(), "40".to_string()),
+        ("fulltext.max-token-length".to_string(), " 40 ".to_string()),
+    ]);
+    let config = TokenizerConfig::from_options(&options)?;
+    assert_eq!(config.tokenizer, TokenizerKind::Raw);
+    assert!(!config.stem);
+    assert_eq!(config.max_token_length, 40);
     Ok(())
 }
 

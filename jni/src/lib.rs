@@ -16,11 +16,14 @@
 // under the License.
 
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JObjectArray, JString, JValue};
-use jni::sys::{jint, jlong, jobject, jstring};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jobject, jstring};
 use jni::{JNIEnv, JavaVM};
 use paimon_ftindex_core::io::{ReadRequest, SeekRead, SeekWrite};
-use paimon_ftindex_core::{FullTextIndexConfig, FullTextIndexReader, FullTextIndexWriter};
-use std::collections::HashMap;
+use paimon_ftindex_core::{
+    FullTextIndexConfig, FullTextIndexReader, FullTextIndexWriter, FullTextMatcher, TokenizerConfig,
+};
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::ptr;
 
@@ -253,6 +256,84 @@ pub extern "system" fn Java_org_apache_paimon_index_fulltext_FullTextNative_sear
         Ok(obj) => obj,
         Err(e) => throw_and_return(&mut env, &e, ptr::null_mut()),
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_apache_paimon_index_fulltext_FullTextNative_filter(
+    mut env: JNIEnv,
+    _class: JClass,
+    reader_ptr: jlong,
+    query: JString,
+) -> jbyteArray {
+    let result = (|| {
+        let reader = handle_ref::<ReaderHandle>(reader_ptr, "reader")?;
+        let query: String = env.get_string(&query).map_err(|e| e.to_string())?.into();
+        let rows = reader.inner.filter(&query).map_err(|e| e.to_string())?;
+        let mut bytes = Vec::with_capacity(rows.serialized_size());
+        rows.serialize_into(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() > jint::MAX as usize {
+            return Err("row bitmap exceeds Java array size".to_string());
+        }
+        env.byte_array_from_slice(&bytes)
+            .map(|array| array.into_raw())
+            .map_err(|e| e.to_string())
+    })();
+    result.unwrap_or_else(|e| throw_and_return(&mut env, &e, ptr::null_mut()))
+}
+
+fn tokenizer_config(options: &str) -> Result<TokenizerConfig, String> {
+    let options = serde_json::from_str(options).map_err(|e| e.to_string())?;
+    TokenizerConfig::from_options(&options).map_err(|e| e.to_string())
+}
+
+struct CachedMatcher {
+    options: String,
+    query: String,
+    matcher: FullTextMatcher,
+}
+
+// Scalar expressions have no close callback. Retain a few compiled queries per
+// thread so predicates on the same row can alternate without rebuilding analyzers.
+const MATCHER_CACHE_SIZE: usize = 4;
+thread_local! {
+    static MATCHERS: RefCell<VecDeque<CachedMatcher>> = const { RefCell::new(VecDeque::new()) };
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_apache_paimon_index_fulltext_FullTextNative_matches(
+    mut env: JNIEnv,
+    _class: JClass,
+    text: JString,
+    query: JString,
+    all: jboolean,
+    options: JString,
+) -> jboolean {
+    let result: Result<bool, String> = MATCHERS.with_borrow_mut(|cache| {
+        let text: String = env.get_string(&text).map_err(|e| e.to_string())?.into();
+        let query: String = env.get_string(&query).map_err(|e| e.to_string())?.into();
+        let options: String = env.get_string(&options).map_err(|e| e.to_string())?.into();
+        if let Some(cached) = cache
+            .iter_mut()
+            .find(|entry| entry.options == options && entry.query == query)
+        {
+            return Ok(cached.matcher.matches(&text, all != 0));
+        }
+        let mut matcher = FullTextMatcher::new(&tokenizer_config(&options)?, &query)
+            .map_err(|e| e.to_string())?;
+        let matched = matcher.matches(&text, all != 0);
+        if cache.len() == MATCHER_CACHE_SIZE {
+            cache.pop_front();
+        }
+        cache.push_back(CachedMatcher {
+            options,
+            query,
+            matcher,
+        });
+        Ok(matched)
+    });
+    result
+        .map(u8::from)
+        .unwrap_or_else(|e| throw_and_return(&mut env, &e, 0))
 }
 
 #[no_mangle]

@@ -125,6 +125,10 @@ final class FullTextNative {
 
     static native FullTextSearchResult search(long readerPtr, String query, int limit);
 
+    static native byte[] filter(long readerPtr, String query);
+
+    static native boolean matches(String text, String query, boolean all, String options);
+
     static native FullTextSearchResult searchWithRoaringFilter(
             long readerPtr, String query, int limit, byte[] roaringFilter);
 

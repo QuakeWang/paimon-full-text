@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.junit.Assume.assumeTrue;
@@ -89,6 +90,31 @@ public class FullTextNativeRoundTripTest {
                 assertEquals("search limit must be positive", expected.getMessage());
             }
         }
+    }
+
+    @Test
+    public void testUnscoredTermFilter() throws Exception {
+        assumeTrue(nativeLibraryAvailable());
+        String options = "{\"tokenizer\":\"jieba\"}";
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        try (FullTextIndexWriter writer =
+                FullTextIndexWriter.create(Collections.singletonMap("tokenizer", "jieba"))) {
+            writer.addDocument(4L, "服务超时");
+            writer.addDocument(17L, "服务重试");
+            writer.addDocument(21L, "服务 正常");
+            writer.writeIndex(output::write);
+        }
+        byte[] bytes = output.toByteArray();
+        try (FullTextIndexReader reader = new FullTextIndexReader(
+                (pos, buf, off, len) -> preadBytes(bytes, pos, buf, off, len))) {
+            byte[] hits = reader.filter(matchQuery("超时 重试", "text"));
+            assertEquals(2, reader.search(matchQuery("服务", "text"), 10, hits).size());
+        }
+        assertTrue(FullTextIndexReader.matches("服务超时", "超时 重试", false, options));
+        assertFalse(FullTextIndexReader.matches("服务超时", "超时 重试", true, options));
+        assertTrue(FullTextIndexReader.matches("服务超时重试", "超时 重试", true, options));
+        assertFalse(FullTextIndexReader.matches("服务 正常", "超时 重试", false, options));
+        assertFalse(FullTextIndexReader.matches("服务超时", "超时 重试", false, "{}"));
     }
 
     @Test

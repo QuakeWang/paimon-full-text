@@ -170,4 +170,24 @@ impl QuerySpec {
     pub(crate) fn from_json(json: &str) -> Result<Self> {
         serde_json::from_str(json).map_err(FtIndexError::from)
     }
+
+    pub(crate) fn needs_phrase_count(&self) -> bool {
+        match self {
+            Self::MatchPhrase { slop, .. } => *slop > 0,
+            Self::Boolean {
+                should,
+                must,
+                must_not,
+                queries,
+            } => should
+                .iter()
+                .chain(must)
+                .chain(must_not)
+                .chain(queries.iter().map(|(_, query)| query))
+                .any(Self::needs_phrase_count),
+            // A boost's negative clause only changes the score.
+            Self::Boost { positive, .. } => positive.needs_phrase_count(),
+            Self::Match { .. } | Self::MultiMatch { .. } => false,
+        }
+    }
 }
