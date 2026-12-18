@@ -53,10 +53,25 @@ fulltext.language
 fulltext.remove-stop-words
 fulltext.stop-words
 fulltext.with-position
+fulltext.build.writer-threads
+fulltext.build.writer-memory-size
 ```
 
 The standalone library accepts both unprefixed keys and `fulltext.` prefixed
 keys.
+
+`fulltext.build.*` options tune how a writer builds an index. They are omitted
+from the index metadata. If multiple keys specify the same build option, their
+values must agree after parsing. For example, `64mb` and `67108864` are
+equivalent memory budgets. Conflicting values cause writer creation to fail.
+`build.writer-threads` (default `1`) is the number of Tantivy indexing threads
+of one writer, and `build.writer-memory-size` (default `50000000`) is the
+memory budget those threads share. Sizes accept `k`/`kb`, `m`/`mb` and
+`g`/`gb` suffixes. Tantivy requires at least 15,000,000 bytes and less than
+4GB of budget per thread, so raise the budget together with the thread count.
+More threads can speed up indexing and produce more segments. Segment layout
+can affect the order of equal-scoring hits and the results of fuzzy queries
+that reach the per-segment expansion limit.
 
 `fulltext.tokenizer` accepts `default`, `simple`, `whitespace`, `raw`,
 `ngram`, `jieba`, `icu`, and `icu/split`. ICU uses built-in dictionaries for

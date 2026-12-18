@@ -48,8 +48,6 @@ use tantivy_fst::Automaton;
 use tantivy_jieba::JiebaTokenizer;
 use tempfile::TempDir;
 
-const INDEX_WRITER_MEMORY_BUDGET_BYTES: usize = 50_000_000;
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct FullTextSearchResult {
     pub row_ids: Vec<i64>,
@@ -139,7 +137,10 @@ impl FullTextIndexWriter {
             .get_field(&config.row_id_field)
             .map_err(|_| FtIndexError::InvalidStorage("missing row_id field".to_string()))?;
         let text_fields = text_field_map(&schema, &config)?;
-        let index_writer = index.writer_with_num_threads(1, INDEX_WRITER_MEMORY_BUDGET_BYTES)?;
+        let index_writer = index.writer_with_num_threads(
+            config.build.writer_threads,
+            config.build.writer_memory_bytes,
+        )?;
         Ok(Self {
             config,
             state: Some(FullTextIndexWriterState {
@@ -367,16 +368,27 @@ impl<R: SeekRead + 'static> FullTextIndexReader<R> {
         } else {
             searcher.search(&tantivy_query, &TopDocs::with_limit(limit).order_by_score())?
         };
-        let mut row_ids = Vec::with_capacity(top_docs.len());
+        // Opening a fast field can read the entire column. Resolve hits one segment at a
+        // time so we read each result column once and release it before opening the next.
+        let mut hits_by_segment = HashMap::new();
+        let mut row_ids = vec![0; top_docs.len()];
         let mut scores = Vec::with_capacity(top_docs.len());
-        for (score, doc_address) in top_docs {
-            let segment_reader = searcher.segment_reader(doc_address.segment_ord);
-            let row_id_column = segment_reader
+        for (rank, (score, address)) in top_docs.into_iter().enumerate() {
+            scores.push(score);
+            hits_by_segment
+                .entry(address.segment_ord)
+                .or_insert_with(Vec::new)
+                .push((rank, address.doc_id));
+        }
+        for (segment_ord, hits) in hits_by_segment {
+            let row_id_column = searcher
+                .segment_reader(segment_ord)
                 .fast_fields()
                 .u64(&self.metadata.config.row_id_field)?
                 .first_or_default_col(0);
-            row_ids.push(row_id_column.get_val(doc_address.doc_id) as i64);
-            scores.push(score);
+            for (rank, doc_id) in hits {
+                row_ids[rank] = row_id_column.get_val(doc_id) as i64;
+            }
         }
         Ok(FullTextSearchResult { row_ids, scores })
     }
@@ -1351,6 +1363,7 @@ impl Automaton for PrefixedDfaAutomaton {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::{PosWriter, SliceReader};
 
     #[test]
     fn added_documents_are_not_retained_as_source_strings() -> Result<()> {
@@ -1370,6 +1383,67 @@ mod tests {
         } = writer;
         assert!(state.is_some());
         assert_eq!(document_count, 10_000);
+        Ok(())
+    }
+
+    #[test]
+    fn fuzzy_expansion_limit_applies_per_segment() -> Result<()> {
+        let mut writer = FullTextIndexWriter::new(FullTextIndexConfig::new())?;
+        writer.add_document(1, "aac")?;
+        writer.state.as_mut().unwrap().index_writer.commit()?;
+        writer.add_document(2, "abc")?;
+        let mut output = PosWriter::new(Vec::new());
+        writer.write(&mut output)?;
+        let reader = FullTextIndexReader::open(SliceReader::new(output.into_inner()))?;
+
+        // A lexicographically earlier term in another segment must not hide the exact match.
+        let query = r#"{"match":{"query":"abc","fuzziness":1,"max_expansions":1}}"#;
+        let mut ids = reader.search(query, 10)?.row_ids;
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn reuses_row_id_columns_across_hits() -> Result<()> {
+        let mut writer = FullTextIndexWriter::new(FullTextIndexConfig::new())?;
+        // Spread IDs over 63 bits so each column exceeds the 64 KiB block cache.
+        let row_id = |n: u64| n.wrapping_mul(0x9e3779b97f4a7c15) as i64 & i64::MAX;
+        for segment in 0..2 {
+            if segment > 0 {
+                writer.state.as_mut().unwrap().index_writer.commit()?;
+            }
+            for doc in 0..12_000 {
+                let rank = doc * 2 + segment;
+                if rank < 20 {
+                    // Increasing field lengths interleave the two segments in score order.
+                    let text = format!("needle{}", " haystack".repeat(rank as usize));
+                    writer.add_document(row_id(rank), text)?;
+                } else {
+                    writer.add_document(row_id(rank), "haystack")?;
+                }
+            }
+        }
+        let mut output = PosWriter::new(Vec::new());
+        writer.write(&mut output)?;
+        let reader = FullTextIndexReader::open(SliceReader::new(output.into_inner()))?;
+        let query = r#"{"match":{"query":"needle"}}"#;
+        reader.search(query, 1)?;
+        let before = reader.read_metrics();
+        let result = reader.search(query, 20)?;
+        let after = reader.read_metrics();
+        assert_eq!(result.row_ids, (0..20).map(row_id).collect::<Vec<_>>());
+        assert!(result.scores.windows(2).all(|s| s[0] > s[1]));
+        // After warming the small blocks only the two large row ID columns require I/O.
+        assert_eq!(after.pread_calls - before.pread_calls, 2);
+
+        let filter = (0..20).step_by(3).map(|n| row_id(n) as u64).collect();
+        let filtered = reader.search_with_filter(query, 5, Some(filter))?;
+        let ranks = [0, 3, 6, 9, 12];
+        assert_eq!(filtered.row_ids, ranks.map(|n| row_id(n as u64)));
+        assert_eq!(filtered.scores, ranks.map(|n| result.scores[n]));
+        // FilterCollector also reads each segment once before the top hits are known.
+        assert!(reader.read_metrics().pread_calls - after.pread_calls <= 4);
         Ok(())
     }
 }

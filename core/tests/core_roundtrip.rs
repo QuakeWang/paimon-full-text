@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use paimon_ftindex_core::build::IndexBuildConfig;
 use paimon_ftindex_core::io::{PosWriter, ReadRequest, SeekRead, SeekWrite, SliceReader};
 use paimon_ftindex_core::storage::{read_header, write_envelope, ArchiveFileEntry, IndexHeader};
 use paimon_ftindex_core::{
@@ -1280,4 +1281,67 @@ fn boolean_query_rejects_only_must_not() -> anyhow::Result<()> {
         .to_string()
         .contains("at least one should or must clause"));
     Ok(())
+}
+
+#[test]
+fn build_options_are_applied_but_not_persisted() -> anyhow::Result<()> {
+    // Four threads require a larger budget than the default 50,000,000 bytes.
+    let options: HashMap<String, String> = [
+        ("fulltext.text-field", "body"),
+        ("fulltext.build.writer-threads", "4"),
+        ("fulltext.build.writer-memory-size", "64mb"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let config = FullTextIndexConfig::from_options(&options)?;
+    let index_config = FullTextIndexConfig::new().with_text_fields(["body"]);
+    assert_eq!(
+        config,
+        index_config.clone().with_build(IndexBuildConfig {
+            writer_threads: 4,
+            writer_memory_bytes: 64 << 20,
+        })
+    );
+
+    let mut writer = FullTextIndexWriter::new(config)?;
+    for row_id in 0..5000 {
+        writer.add_document(row_id, format!("shared marker{row_id}"))?;
+    }
+    let mut output = PosWriter::new(Vec::new());
+    writer.write(&mut output)?;
+    let bytes = output.into_inner();
+
+    let header_len = u32::from_be_bytes(bytes[12..16].try_into()?) as usize;
+    let header: serde_json::Value = serde_json::from_slice(&bytes[16..16 + header_len])?;
+    assert!(header["metadata"]["config"].get("build").is_none());
+
+    let reader = FullTextIndexReader::open(SliceReader::new(bytes))?;
+    assert_eq!(reader.metadata().config, index_config);
+    assert_eq!(reader.metadata().document_count, 5000);
+    let result = reader.search(match_query("marker4242", "body"), 10)?;
+    assert_eq!(result.row_ids, vec![4242]);
+    Ok(())
+}
+
+#[test]
+fn invalid_build_options_are_rejected() {
+    for (key, value) in [
+        ("build.writer-threads", "0"),
+        ("build.writer-memory-size", "1mb"),
+    ] {
+        let options = HashMap::from([(key.to_string(), value.to_string())]);
+        let err = FullTextIndexConfig::from_options(&options).unwrap_err();
+        assert!(err.to_string().contains(key), "{err}");
+    }
+
+    // Reject invalid programmatic settings before Tantivy divides the budget by zero.
+    let config = FullTextIndexConfig::new().with_build(IndexBuildConfig {
+        writer_threads: 0,
+        ..IndexBuildConfig::default()
+    });
+    assert!(matches!(
+        FullTextIndexWriter::new(config),
+        Err(paimon_ftindex_core::FtIndexError::InvalidOption { key, .. }) if key == "build.writer-threads"
+    ));
 }

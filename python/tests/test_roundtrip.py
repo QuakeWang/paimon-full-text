@@ -18,6 +18,8 @@
 from io import BytesIO
 import struct
 
+import pytest
+
 from paimon_ftindex import (
     FullTextIndexReader,
     FullTextIndexWriter,
@@ -53,6 +55,17 @@ def test_python_round_trip():
     assert scores[0] > 0
     assert after_search.pread_calls >= after_prewarm.pread_calls
     assert after_search.cache_misses >= metrics.cache_misses
+
+
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+def test_conflicting_build_options_fail_cleanly():
+    with pytest.raises(RuntimeError, match=r"build\.writer-threads.*conflict"):
+        FullTextIndexWriter(
+            {
+                "build.writer-threads": "1",
+                "fulltext.build.writer_threads": "2",
+            }
+        )
 
 
 def test_python_search_with_roaring_filter():

@@ -30,9 +30,10 @@ from ._ffi import (
 
 class FullTextIndexWriter:
     def __init__(self, options=None):
-        options = options or {}
+        self._ptr = None
         self._closed = False
         self._output_refs = None
+        options = options or {}
         keys = [str(k).encode("utf-8") for k in options.keys()]
         values = [str(v).encode("utf-8") for v in options.values()]
         key_array = (c_char_p * len(keys))(*keys) if keys else None
