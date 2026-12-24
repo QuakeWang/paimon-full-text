@@ -162,8 +162,7 @@ public class FullTextNativeRoundTripTest {
                 Arrays.asList(
                     Collections.singletonMap("text-field", "内容"),
                     Collections.singletonMap("text-fields", "body,title"),
-                    conflictingFieldOptions()
-                )) {
+                    Collections.singletonMap("columns", "title"))) {
             ByteArrayOutputStream output = new ByteArrayOutputStream();
             try (FullTextIndexWriter writer = FullTextIndexWriter.create(options)) {
                 writer.addDocument(3L, "apache paimon");
@@ -180,10 +179,10 @@ public class FullTextNativeRoundTripTest {
                 assertEquals(1, reader.search(matchQuery("paimon", field), 10).size());
                 if (options.containsKey("text-field")) {
                     assertEquals("内容", field);
-                } else if (!options.containsKey("columns")) {
+                } else if (options.containsKey("text-fields")) {
                     assertEquals("body", field);
                 } else {
-                    assertTrue(field.equals("body") || field.equals("title"));
+                    assertEquals("title", field);
                 }
             } finally {
                 reader.close();
@@ -202,6 +201,17 @@ public class FullTextNativeRoundTripTest {
         options.put("text-fields", "body");
         options.put("columns", "title");
         return options;
+    }
+
+    @Test
+    public void testWriterRejectsConflictingFieldOptions() {
+        assumeTrue(nativeLibraryAvailable());
+        try (FullTextIndexWriter ignored = FullTextIndexWriter.create(conflictingFieldOptions())) {
+            fail("Expected conflicting field options to be rejected");
+        } catch (RuntimeException expected) {
+            assertTrue(expected.getMessage().contains("text-fields"));
+            assertTrue(expected.getMessage().contains("conflict"));
+        }
     }
 
     @Test

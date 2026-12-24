@@ -58,6 +58,7 @@ impl FullTextIndexConfig {
         Self::default()
     }
 
+    /// Parses index options. Aliases of the same option must agree after parsing.
     pub fn from_options(options: &HashMap<String, String>) -> Result<Self> {
         let tokenizer = TokenizerConfig::from_options(options)?;
         let build = IndexBuildConfig::from_options(options)?;
@@ -67,9 +68,11 @@ impl FullTextIndexConfig {
         for (raw_key, value) in options {
             let key = normalize_option_key(raw_key);
             match key.as_str() {
-                "row-id-field" => row_id_field = Some(clean_name(value, &key)?),
-                "text-field" => text_field = Some(clean_name(value, &key)?),
-                "text-fields" | "columns" => text_fields = Some(split_text_fields(value)?),
+                "row-id-field" => set_option(&mut row_id_field, &key, clean_name(value, &key)?)?,
+                "text-field" => set_option(&mut text_field, &key, clean_name(value, &key)?)?,
+                "text-fields" | "columns" => {
+                    set_option(&mut text_fields, "text-fields", split_text_fields(value)?)?
+                }
                 _ => {}
             }
         }
@@ -183,6 +186,14 @@ pub(crate) fn normalize_option_key(raw_key: &str) -> String {
         .replace('_', "-")
 }
 
+fn set_option<T: PartialEq>(slot: &mut Option<T>, key: &str, parsed: T) -> Result<()> {
+    if slot.as_ref().is_some_and(|old| old != &parsed) {
+        return invalid(key, "conflicting values for aliases of the same option");
+    }
+    *slot = Some(parsed);
+    Ok(())
+}
+
 fn clean_name(value: &str, key: &str) -> Result<String> {
     let value = value.trim();
     if value.is_empty() {
@@ -232,4 +243,100 @@ fn invalid<T>(key: &str, message: &str) -> Result<T> {
         key: key.to_string(),
         message: message.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(pairs: &[(&str, &str)]) -> Result<FullTextIndexConfig> {
+        let options = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        FullTextIndexConfig::from_options(&options)
+    }
+
+    #[test]
+    fn accepts_equivalent_field_aliases() {
+        let config = parse(&[
+            ("row-id-field", " id "),
+            ("fulltext.ROW_ID_FIELD", "id"),
+            ("text-field", " body "),
+            ("tantivy.Text_Field", "body"),
+        ])
+        .unwrap();
+        assert_eq!(config.row_id_field, "id");
+        assert_eq!(config.text_fields, ["body"]);
+
+        let config = parse(&[
+            ("fulltext.TEXT_FIELDS", "title;body"),
+            ("tantivy.columns", " title, body, title "),
+        ])
+        .unwrap();
+        assert_eq!(config.text_fields, ["title", "body"]);
+    }
+
+    #[test]
+    fn rejects_conflicting_field_aliases() {
+        fn assert_conflict(expected_key: &str, pairs: &[(&str, &str)]) {
+            for _ in 0..32 {
+                let err = parse(pairs).unwrap_err();
+                assert!(matches!(
+                    err,
+                    FtIndexError::InvalidOption { key, message }
+                        if key == expected_key && message.contains("conflict")
+                ));
+            }
+        }
+
+        assert_conflict(
+            "row-id-field",
+            &[("row-id-field", "id"), ("fulltext.row_id_field", "ID")],
+        );
+        assert_conflict(
+            "text-field",
+            &[("text-field", "body"), ("tantivy.text_field", "title")],
+        );
+        assert_conflict(
+            "text-fields",
+            &[("text-fields", "body"), ("columns", "title")],
+        );
+        assert_conflict(
+            "text-fields",
+            &[("text-fields", "title,body"), ("columns", "body,title")],
+        );
+        assert_conflict(
+            "text-field",
+            &[
+                ("text-field", "body"),
+                ("fulltext.text-field", "title"),
+                ("text-fields", "title,body"),
+            ],
+        );
+    }
+
+    #[test]
+    fn text_fields_take_precedence_over_text_field() {
+        for key in ["text-fields", "columns"] {
+            for _ in 0..32 {
+                let config = parse(&[("text-field", "body"), (key, "title,body")]).unwrap();
+                assert_eq!(config.text_fields, ["title", "body"]);
+                assert_eq!(config.default_text_field(), "title");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_field_names() {
+        for (key, value) in [
+            ("row-id-field", " "),
+            ("text-field", ""),
+            ("text-fields", " , ; "),
+            ("text-fields", "body,row_id"),
+        ] {
+            let err = parse(&[(key, value)]).unwrap_err();
+            assert!(matches!(err, FtIndexError::InvalidOption { key: k, .. } if k == key));
+        }
+    }
 }
